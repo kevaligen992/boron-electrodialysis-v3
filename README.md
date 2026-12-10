@@ -36,7 +36,7 @@ PYTHONPATH=src python3 -m boron_electrodialysis.cli serve --host 127.0.0.1 --por
 2. `ion_flux_align`：面向硼浓度、进水盐度与极限电流密度的平移中心化离散度缩放（避免大基数偏移消去），提供零方差与空膜堆保护以及极化率溢出安全加权。
 3. `stack_shard_merge`：基于 `fractions.Fraction` 的定标精确有理数分片归约器，保证单条、微批、整批、乱序、多分片与含占位掩码调度下的位级等价，并支持精确可逆撤回与版本快照恢复。
 4. `fouling_quarantine`：结垢与污染异常膜堆识别、平滑衰减与硬隔离仲裁，内置极大/极小电导评分的峰值平移指数归一化及过期版本拦截。
-5. `voltage_accum`：脱盐率校准权重微批梯度累加器，具备 L2 范数裁剪、电极倒极衰减调度与膜堆版本门禁。
+5. `voltage_accum`：脱盐率校准权重微批梯度累加器，具备 L2 范数裁剪、按生产周期归属的电极倒极衰减调度（同一倒极被多膜堆补报只衰减一次）与膜堆版本门禁。
 6. `membrane_wal_store`：基于 SQLite WAL 模式的检查点账本（`membrane_revisions`、`stack_commits`、`fouling_holds`），通过 `BEGIN IMMEDIATE` 实现乐观并发控制、幂等提交键去重、延迟分片撤回与版本回滚。
 7. `desalt_verifier`：多调度重排/分片/填充位级等价套件、故障回放验证器及基于 `tracemalloc` 的线性内存界探针。
 
@@ -49,7 +49,7 @@ PYTHONPATH=src python3 -m boron_electrodialysis.cli serve --host 127.0.0.1 --por
 - `GET /healthz`：健康检查与当前活跃膜堆版本号。
 - `GET /routes`：返回全部已注册路由说明。
 - `GET /api/v1/stacks/revisions`：查询当前 SQLite WAL 账本修订历史、有效结垢隔离记录、精确归约指标与校准权重。
-- `POST /api/v1/stacks/commit`：提交一个周期的膜对遥测集合，支持幂等 `batch_key`、乐观并发 `expected_revision`、电极倒极标记 `polarity_reversed` 与微批切分大小 `micro_chunk_size`。
+- `POST /api/v1/stacks/commit`：提交一个周期的膜对遥测集合，支持幂等 `batch_key`、乐观并发 `expected_revision`、电极倒极标记 `polarity_reversed`、微批切分大小 `micro_chunk_size` 与生产周期分组覆盖 `batch_key_group`（默认按因果窗口起点自动识别周期）。同一倒极被多个膜堆补报时只衰减一次学习率。
 - `POST /api/v1/stacks/retract`：对已提交的延迟或异常分片执行精确有理数减法撤回并记录新版本。
 - `POST /api/v1/stacks/rollback`：将账本与下游归约器、隔离表及权重累加器原子回滚至指定目标版本。
 

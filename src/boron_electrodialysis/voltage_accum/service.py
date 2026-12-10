@@ -1,7 +1,27 @@
-"""Microbatch gradient accumulator with L2 clipping, polarity decay, and rollback."""
+"""Microbatch gradient accumulator with L2 clipping, polarity decay, and rollback.
+
+Polarity-reversal attribution is per **production cycle**, not per commit.  A
+single physical electrode reversal may be observed by several membrane stacks
+and posted as several supplemental commits; all of them share the cycle
+identified by the causal window start, and exactly one learning-rate decay is
+attributed to that cycle.  The decay applies to every commit of the cycle, so
+single-stack, microbatch, full-batch and retried reporting schedules converge
+to the same calibrated weights.
+
+The accumulator keeps the committed steps of the active revision history in
+memory together with retraction bookkeeping:
+
+* A retraction removes one step from production without undoing later healthy
+  commits; the surviving steps replay in production order, so reversing the
+  only reversal witness of a cycle also rewinds that decay.
+* A rollback restores the steps and retraction events that existed at the
+  target revision, so both the reversal count and the resulting weights return
+  to the production-order state of that revision.
+"""
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from fractions import Fraction
 import math
 from typing import Iterable, Sequence
@@ -49,6 +69,35 @@ def clip_l2_gradient(
     return clipped, raw_norm, compute_l2_norm(clipped), True
 
 
+@dataclass(frozen=True)
+class _CommittedStep:
+    """Immutable record of one committed calibration step for exact replay."""
+
+    revision: int
+    cycle_key: str
+    cycle_start_ms: int
+    polarity_reversed: bool
+    cell_count: int
+    grad_sum: tuple[Fraction, Fraction, Fraction]
+
+
+@dataclass(frozen=True)
+class _StepOutcome:
+    eff_lr: float
+    gradient: tuple[float, float, float]
+    raw_norm: float
+    clipped_norm: float
+    was_clipped: bool
+
+
+@dataclass(frozen=True)
+class _HistorySnapshot:
+    """Failure-recovery snapshot of committed steps and retraction events."""
+
+    steps: dict[int, _CommittedStep]
+    retractions: tuple[tuple[int, int], ...]
+
+
 class VoltageAccumService:
     """Accumulates microbatch desalination gradients with strict revision fencing."""
 
@@ -58,6 +107,7 @@ class VoltageAccumService:
         initial_weights: tuple[float, float, float] = (0.50, 0.30, 0.20),
     ) -> None:
         self._config = config or VoltageAccumConfig()
+        self._initial_weights = initial_weights
         self._weights = initial_weights
         self._active_revision = 0
         self._reversal_count = 0
@@ -67,9 +117,10 @@ class VoltageAccumService:
             Fraction(0, 1),
             Fraction(0, 1),
         ]
-        self._snapshots: dict[int, VoltageWeightState] = {
-            0: self.snapshot_state()
-        }
+        self._steps: dict[int, _CommittedStep] = {}
+        self._retractions: tuple[tuple[int, int], ...] = ()
+        self._cycle_keys: set[str] = set()
+        self._last_cycle_start: int | None = None
 
     @property
     def config(self) -> VoltageAccumConfig:
@@ -85,6 +136,11 @@ class VoltageAccumService:
     def weights(self) -> tuple[float, float, float]:
         """Return current calibrated desalination weights."""
         return self._weights
+
+    @property
+    def reversal_count(self) -> int:
+        """Return the number of distinct production cycles that reversed."""
+        return self._reversal_count
 
     def _effective_lr(self, reversal_count: int) -> float:
         return self._config.base_learning_rate * (
@@ -161,71 +217,163 @@ class VoltageAccumService:
         self._staged_cells = 0
         self._staged_grad = [Fraction(0, 1), Fraction(0, 1), Fraction(0, 1)]
 
-    def commit_step(
+    def _apply_gradient_step(
         self,
-        membrane_revision: int,
-        polarity_reversed: bool = False,
-    ) -> AccumulatedStepResult:
-        """Apply L2 clipping and polarity-reversal decay to staged gradients."""
-        if membrane_revision <= self._active_revision:
-            raise StaleRevisionError(
-                f"commit revision {membrane_revision} must exceed active {self._active_revision}"
-            )
-
-        next_reversals = self._reversal_count + (1 if polarity_reversed else 0)
-        eff_lr = self._effective_lr(next_reversals)
-
-        if self._staged_cells == 0:
-            self._reversal_count = next_reversals
-            self._active_revision = membrane_revision
-            self._snapshots[membrane_revision] = self.snapshot_state()
-            return AccumulatedStepResult(
-                membrane_revision=membrane_revision,
-                total_cells=0,
-                raw_grad_norm=0.0,
-                clipped_grad_norm=0.0,
-                was_clipped=False,
-                polarity_reversed=polarity_reversed,
-                effective_lr=eff_lr,
-                gradient=(0.0, 0.0, 0.0),
-                updated_weights=self._weights,
-            )
-
-        denom = Fraction(self._staged_cells, 1)
+        weights: tuple[float, float, float],
+        grad_sum: tuple[Fraction, Fraction, Fraction],
+        cell_count: int,
+        eff_lr: float,
+    ) -> tuple[tuple[float, float, float], _StepOutcome]:
+        """Apply one clipped gradient step; used both live and during replay."""
+        if cell_count == 0:
+            return weights, _StepOutcome(eff_lr, (0.0, 0.0, 0.0), 0.0, 0.0, False)
+        denom = Fraction(cell_count, 1)
         mean_grad = (
-            float(self._staged_grad[0] / denom),
-            float(self._staged_grad[1] / denom),
-            float(self._staged_grad[2] / denom),
+            float(grad_sum[0] / denom),
+            float(grad_sum[1] / denom),
+            float(grad_sum[2] / denom),
         )
         clipped_grad, raw_norm, clipped_norm, was_clipped = clip_l2_gradient(
             mean_grad,
             max_norm=self._config.max_grad_norm,
         )
-
         decay_mult = 1.0 - (self._config.weight_decay * eff_lr)
         updated = (
-            (self._weights[0] * decay_mult) - (eff_lr * clipped_grad[0]),
-            (self._weights[1] * decay_mult) - (eff_lr * clipped_grad[1]),
-            (self._weights[2] * decay_mult) - (eff_lr * clipped_grad[2]),
+            (weights[0] * decay_mult) - (eff_lr * clipped_grad[0]),
+            (weights[1] * decay_mult) - (eff_lr * clipped_grad[1]),
+            (weights[2] * decay_mult) - (eff_lr * clipped_grad[2]),
+        )
+        outcome = _StepOutcome(eff_lr, clipped_grad, raw_norm, clipped_norm, was_clipped)
+        return updated, outcome
+
+    def _ordered_steps(self) -> list[_CommittedStep]:
+        retired = {orig for _event, orig in self._retractions}
+        return sorted(
+            (step for rev, step in self._steps.items() if rev not in retired),
+            key=lambda r: (r.cycle_start_ms, r.revision),
         )
 
+    def _replay(self) -> dict[int, _StepOutcome]:
+        """Rebuild weights and reversal attribution from active committed steps.
+
+        Steps replay in production order (cycle start, then revision).  Each
+        distinct reversed cycle contributes exactly one decay, applied from the
+        first step of that cycle onward, so a reversal reported by several
+        stacks is never decayed more than once.
+        """
+        steps = self._ordered_steps()
+        reversed_cycles = {s.cycle_key for s in steps if s.polarity_reversed}
+        weights = self._initial_weights
+        reversal_count = 0
+        seen: set[str] = set()
+        outcomes: dict[int, _StepOutcome] = {}
+        for step in steps:
+            if step.cycle_key not in seen:
+                seen.add(step.cycle_key)
+                if step.cycle_key in reversed_cycles:
+                    reversal_count += 1
+            eff_lr = self._effective_lr(reversal_count)
+            weights, outcomes[step.revision] = self._apply_gradient_step(
+                weights, step.grad_sum, step.cell_count, eff_lr
+            )
+        self._weights = weights
+        self._reversal_count = reversal_count
+        self._cycle_keys = seen
+        self._last_cycle_start = steps[-1].cycle_start_ms if steps else None
+        return outcomes
+
+    def _can_append(self, step: _CommittedStep) -> bool:
+        """Return True when an incremental step is equivalent to a full replay."""
+        if self._last_cycle_start is not None and step.cycle_start_ms < self._last_cycle_start:
+            return False
+        # A late reversal witness inside an already-seen cycle must decay the
+        # whole cycle retroactively, so it requires replay.
+        if step.polarity_reversed and step.cycle_key in self._cycle_keys:
+            return False
+        return True
+
+    def _append(self, step: _CommittedStep) -> _StepOutcome:
+        self._steps[step.revision] = step
+        if step.cycle_key not in self._cycle_keys:
+            self._cycle_keys.add(step.cycle_key)
+            if step.polarity_reversed:
+                self._reversal_count += 1
+        eff_lr = self._effective_lr(self._reversal_count)
+        self._weights, outcome = self._apply_gradient_step(
+            self._weights, step.grad_sum, step.cell_count, eff_lr
+        )
+        if self._last_cycle_start is None:
+            self._last_cycle_start = step.cycle_start_ms
+        else:
+            self._last_cycle_start = max(self._last_cycle_start, step.cycle_start_ms)
+        return outcome
+
+    def commit_step(
+        self,
+        membrane_revision: int,
+        polarity_reversed: bool = False,
+        cycle_key: str | None = None,
+        cycle_start_ms: int | None = None,
+    ) -> AccumulatedStepResult:
+        """Apply L2 clipping and per-production-cycle polarity decay.
+
+        Args:
+            membrane_revision: Strictly advancing ledger revision.
+            polarity_reversed: Whether this report observed an electrode
+                polarity reversal.
+            cycle_key: Production cycle identity.  When omitted, each commit is
+                treated as its own cycle, preserving the per-commit decay
+                contract for direct accumulator users.
+            cycle_start_ms: Production cycle causal start used for replay
+                ordering.  Defaults to the revision when ``cycle_key`` is
+                omitted, or to ``0`` otherwise.
+        """
+        if membrane_revision <= self._active_revision:
+            raise StaleRevisionError(
+                f"commit revision {membrane_revision} must exceed active {self._active_revision}"
+            )
+
+        # Without a causal start, fall back to the monotonic revision so
+        # repeated commits still append instead of forcing a replay.
+        cycle = f"revision:{membrane_revision}" if cycle_key is None else cycle_key
+        start = membrane_revision if cycle_start_ms is None else int(cycle_start_ms)
+
+        step = _CommittedStep(
+            revision=membrane_revision,
+            cycle_key=cycle,
+            cycle_start_ms=start,
+            polarity_reversed=bool(polarity_reversed),
+            cell_count=self._staged_cells,
+            grad_sum=(
+                self._staged_grad[0],
+                self._staged_grad[1],
+                self._staged_grad[2],
+            ),
+        )
         total_cells = self._staged_cells
-        self._weights = updated
-        self._reversal_count = next_reversals
-        self._active_revision = membrane_revision
         self.clear_staged()
-        self._snapshots[membrane_revision] = self.snapshot_state()
+        self._active_revision = membrane_revision
+
+        if self._can_append(step):
+            outcome = self._append(step)
+        else:
+            self._steps[step.revision] = step
+            outcomes = self._replay()
+            outcome = outcomes.get(
+                membrane_revision,
+                _StepOutcome(self._effective_lr(self._reversal_count), (0.0, 0.0, 0.0), 0.0, 0.0, False),
+            )
 
         return AccumulatedStepResult(
             membrane_revision=membrane_revision,
             total_cells=total_cells,
-            raw_grad_norm=raw_norm,
-            clipped_grad_norm=clipped_norm,
-            was_clipped=was_clipped,
-            polarity_reversed=polarity_reversed,
-            effective_lr=eff_lr,
-            gradient=clipped_grad,
-            updated_weights=updated,
+            raw_grad_norm=outcome.raw_norm,
+            clipped_grad_norm=outcome.clipped_norm,
+            was_clipped=outcome.was_clipped,
+            polarity_reversed=bool(polarity_reversed),
+            effective_lr=outcome.eff_lr,
+            gradient=outcome.gradient,
+            updated_weights=self._weights,
         )
 
     def step_from_shards(
@@ -233,6 +381,8 @@ class VoltageAccumService:
         shards: Iterable[ExactStackAccumulator],
         membrane_revision: int,
         polarity_reversed: bool = False,
+        cycle_key: str | None = None,
+        cycle_start_ms: int | None = None,
     ) -> AccumulatedStepResult:
         """Stage a sequence of microbatch shards and commit one calibrated step."""
         self._guard_revision(membrane_revision)
@@ -241,7 +391,80 @@ class VoltageAccumService:
         return self.commit_step(
             membrane_revision=membrane_revision,
             polarity_reversed=polarity_reversed,
+            cycle_key=cycle_key,
+            cycle_start_ms=cycle_start_ms,
         )
+
+    def retract_revision(self, retracted_revision: int, new_revision: int) -> VoltageWeightState:
+        """Remove one committed step and replay the production-order state.
+
+        Used when a late or faulty report is retracted without undoing later
+        healthy commits.  If the retracted step was the only reversal witness
+        of its cycle, the reversal count drops and all surviving steps are
+        recomputed with the restored learning rate.
+        """
+        if new_revision <= self._active_revision:
+            raise StaleRevisionError(
+                f"retraction revision {new_revision} must exceed active {self._active_revision}"
+            )
+        if retracted_revision not in self._steps:
+            raise KeyError(f"unknown committed accumulator revision: {retracted_revision}")
+        self._retractions = (*self._retractions, (new_revision, retracted_revision))
+        self._active_revision = new_revision
+        self.clear_staged()
+        self._replay()
+        return self.snapshot_state()
+
+    def reconstruct_reversal_history(
+        self,
+        commits: Iterable[tuple[int, str, int, bool, int]],
+    ) -> VoltageWeightState:
+        """Rebuild reversal attribution from ledger replay entries.
+
+        Each entry is ``(revision, cycle_key, cycle_start_ms, polarity_reversed,
+        cell_count)``.  Reversed cycles are attributed once each, so a reversal
+        split across several supplemental stack reports resolves to one decay.
+        Used on cold replay when in-memory gradient history is not available.
+        """
+        self._steps = {
+            int(rev): _CommittedStep(
+                revision=int(rev),
+                cycle_key=str(cycle),
+                cycle_start_ms=int(start),
+                polarity_reversed=bool(flag),
+                cell_count=int(count),
+                grad_sum=(Fraction(0, 1), Fraction(0, 1), Fraction(0, 1)),
+            )
+            for rev, cycle, start, flag, count in commits
+        }
+        self._retractions = ()
+        self._active_revision = max(self._steps, default=0)
+        self.clear_staged()
+        self._replay()
+        return self.snapshot_state()
+
+    def snapshot_history(self) -> _HistorySnapshot:
+        """Return committed steps and retraction events for failure recovery."""
+        return _HistorySnapshot(steps=dict(self._steps), retractions=self._retractions)
+
+    def restore_history(self, history: _HistorySnapshot) -> VoltageWeightState:
+        """Restore committed-step history captured by :meth:`snapshot_history`."""
+        self._steps = dict(history.steps)
+        self._retractions = history.retractions
+        self._active_revision = max(
+            [*self._steps, *(event for event, _orig in self._retractions), 0]
+        )
+        self.clear_staged()
+        self._replay()
+        return self.snapshot_state()
+
+    def reversal_cycle_history(self) -> tuple[tuple[str, int], ...]:
+        """Return ``(cycle_key, cycle_start_ms)`` of every reversed cycle."""
+        cycles: dict[str, int] = {}
+        for step in self._ordered_steps():
+            if step.polarity_reversed:
+                cycles.setdefault(step.cycle_key, step.cycle_start_ms)
+        return tuple(sorted(cycles.items(), key=lambda item: (item[1], item[0])))
 
     def predict_desalination_score(self, report: ReducedStackReport) -> float:
         """Predict calibrated desalination efficiency score from a reduced report."""
@@ -253,15 +476,22 @@ class VoltageAccumService:
         )
 
     def rollback_to_revision(self, target_revision: int) -> VoltageWeightState:
-        """Restore weights at target_revision and purge staged/newer state."""
-        if target_revision not in self._snapshots:
+        """Restore weights at target_revision and purge staged/newer state.
+
+        Steps committed after the target are discarded, and so are retraction
+        events recorded after the target.  Rolling back to a revision that
+        preceded a retraction therefore resurrects the retracted step, which is
+        what the reducer's revision snapshots restore as well.
+        """
+        if target_revision < 0 or target_revision > self._active_revision:
             raise KeyError(f"unknown voltage accumulator revision: {target_revision}")
-        snap = self._snapshots[target_revision]
-        self._weights = snap.weights
-        self._reversal_count = snap.reversal_count
+        self._steps = {
+            rev: step for rev, step in self._steps.items() if rev <= target_revision
+        }
+        self._retractions = tuple(
+            pair for pair in self._retractions if pair[0] <= target_revision
+        )
         self._active_revision = target_revision
         self.clear_staged()
-        for rev in list(self._snapshots.keys()):
-            if rev > target_revision:
-                del self._snapshots[rev]
+        self._replay()
         return self.snapshot_state()

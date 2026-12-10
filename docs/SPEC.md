@@ -40,6 +40,7 @@ Request JSON:
 ```json
 {
   "batch_key": "cycle-2026-001",
+  "batch_key_group": "cycle@1733700000000",
   "window_start_ms": 1733700000000,
   "window_cutoff_ms": 1733700600000,
   "expected_revision": 0,
@@ -49,24 +50,36 @@ Request JSON:
 }
 ```
 Responses:
-- `201 Created` on fresh commit with `receipt`, `ingest`, `alignment`, `fouling`, `report`, `voltage_step`, and `predicted_score`.
+- `201 Created` on fresh commit with `receipt`, `cycle_key`, `ingest`, `alignment`, `fouling`, `report`, `voltage_step`, and `predicted_score`.
 - `200 OK` with `idempotent_replay: true` if `batch_key` was already committed.
 - `400 Bad Request` for malformed JSON or missing required fields.
 - `409 Conflict` for optimistic concurrency mismatch or stale membrane revision.
 
+**Production-cycle polarity attribution.** A single physical electrode
+reversal is often observed by several stacks and posted as several
+supplemental commits. The engine derives the production cycle from the causal
+`window_start_ms` (`cycle@<window_start_ms>`); optional `batch_key_group`
+overrides it when a caller groups unusually. All commits of one cycle share at
+most **one** learning-rate decay, and that decay is applied from the first
+commit of the cycle onward, so a supplemental stack report arriving before or
+after the main body produces the same weights as single-stack, microbatch,
+full-batch and idempotent retry schedules.
+
 ### `POST /api/v1/stacks/retract`
 Request JSON: `{"batch_key": "cycle-2026-001", "reason": "late_sensor_fault"}`.
-Returns `200 OK` with `retraction`, updated `report`, and `weights`, or `409 Conflict` if the key is missing or already retracted.
+Returns `200 OK` with `retraction`, updated `report`, and `weights`, or `409 Conflict` if the key is missing or already retracted. Retraction replays the surviving commits in production order; removing the only reversal witness of a cycle rewinds that cycle's decay exactly.
 
 ### `POST /api/v1/stacks/rollback`
 Request JSON: `{"target_revision": 1}`.
-Returns `200 OK` with `rollback`, restored `report`, restored `weights`, and `active_holds`, or `409 Conflict` if `target_revision` is unknown or inactive.
+Returns `200 OK` with `rollback`, restored `report`, restored `weights`, and `active_holds`, or `409 Conflict` if `target_revision` is unknown or inactive. The restored `weights.reversal_count` is the number of distinct reversed production cycles active at that revision; reversing a retraction event resurrects the retracted commit.
 
 ## 3. SQLite WAL Schema
 
 - `membrane_revisions(revision PK, batch_key, status, cell_count, exact_signature_json, weights_json, reversal_count, created_ts_ms)`
-- `stack_commits(batch_key PK, revision, status, shard_json, report_json, created_ts_ms)`
+- `stack_commits(batch_key PK, revision, status, shard_json, report_json, created_ts_ms, cycle_key, cycle_start_ms, polarity_reversed)`
 - `fouling_holds(id PK, revision, stack_id, status, attenuation, reason, active)`
+
+`stack_commits.cycle_key` / `cycle_start_ms` / `polarity_reversed` persist the production-cycle attribution so that active commits can be replayed in production order after a rollback or on cold start. Pre-existing ledgers are migrated in place on open.
 
 All write transitions execute inside explicit `BEGIN IMMEDIATE ... COMMIT` transactions with WAL journaling enabled for file-backed databases.
 

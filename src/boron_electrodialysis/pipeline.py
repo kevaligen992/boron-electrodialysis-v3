@@ -12,6 +12,7 @@ from boron_electrodialysis.ion_flux_align import FluxAlignmentConfig, IonFluxAli
 from boron_electrodialysis.membrane_wal_store import MembraneWalStoreService, RevisionConflictError
 from boron_electrodialysis.stack_shard_merge import ShardMergePolicy, StackShardMergeService
 from boron_electrodialysis.voltage_accum import VoltageAccumConfig, VoltageAccumService
+from boron_electrodialysis.voltage_accum.cycles import derive_cycle_key
 
 
 class ElectrodialysisPipeline:
@@ -53,8 +54,16 @@ class ElectrodialysisPipeline:
         expected_revision: int | None = None,
         polarity_reversed: bool = False,
         micro_chunk_size: int | None = None,
+        batch_key_group: str | None = None,
     ) -> dict[str, object]:
-        """Ingest, align, quarantine, merge, accumulate, and commit one stack payload."""
+        """Ingest, align, quarantine, merge, accumulate, and commit one stack payload.
+
+        A single physical polarity reversal may be reported by several membrane
+        stacks as separate commits.  Those commits share the production cycle
+        identified by ``window_start_ms`` (``batch_key_group`` is an optional
+        override).  At most one learning-rate decay is attributed per cycle,
+        regardless of how many stacks or micro shards report it.
+        """
         with self._lock:
             cached = self.store.find_committed_batch(batch_key)
             if cached is not None:
@@ -72,6 +81,11 @@ class ElectrodialysisPipeline:
 
             next_rev = self.store.peek_next_revision()
             policy = IngestWindowPolicy(int(window_start_ms), int(window_cutoff_ms))
+            cycle_key = (
+                batch_key_group
+                if batch_key_group
+                else derive_cycle_key(int(window_start_ms), int(window_cutoff_ms))
+            )
             ingest_summary = self.ingest.ingest_mappings(raw_records, policy)
             aligned_batch = self.align.align_cells(ingest_summary.accepted)
 
@@ -86,9 +100,24 @@ class ElectrodialysisPipeline:
                 micro_shards = [self.merger.build_shard_from_aligned(ch, fouling.attenuations) for ch in chunks]
                 combined_shard = self.merger.merge_accumulators(micro_shards)
                 report = self.merger.commit_shard(combined_shard, revision=next_rev)
-                step_result = self.accum.step_from_shards(micro_shards, next_rev, polarity_reversed)
+                step_result = self.accum.step_from_shards(
+                    micro_shards,
+                    next_rev,
+                    polarity_reversed,
+                    cycle_key=cycle_key,
+                    cycle_start_ms=int(window_start_ms),
+                )
                 receipt = self.store.commit_batch(
-                    batch_key, exp_rev, next_rev, combined_shard, report, self.accum.snapshot_state(), fouling.decisions
+                    batch_key,
+                    exp_rev,
+                    next_rev,
+                    combined_shard,
+                    report,
+                    self.accum.snapshot_state(),
+                    fouling.decisions,
+                    cycle_key=cycle_key,
+                    cycle_start_ms=int(window_start_ms),
+                    polarity_reversed=polarity_reversed,
                 )
             except Exception:
                 self._rollback_memory(active_rev)
@@ -97,6 +126,7 @@ class ElectrodialysisPipeline:
             return {
                 "receipt": receipt.to_dict(),
                 "idempotent_replay": False,
+                "cycle_key": cycle_key,
                 "ingest": ingest_summary.to_dict(),
                 "alignment": aligned_batch.to_dict(),
                 "fouling": fouling.to_dict(),
@@ -106,18 +136,32 @@ class ElectrodialysisPipeline:
             }
 
     def retract_stack_batch(self, batch_key: str, reason: str = "late_shard_retraction") -> dict[str, object]:
-        """Retract a previously committed stack batch via exact rational subtraction."""
+        """Retract a previously committed stack batch via exact rational subtraction.
+
+        Every retraction advances the ledger and replays the surviving commits
+        in production order, so the reversal count and the weights return to
+        the state that production without the retracted report would have
+        produced.  Retracting the only reversal witness of a cycle therefore
+        rewinds that decay; retracting a plain supplemental report leaves the
+        attribution untouched.
+        """
         with self._lock:
             active_rev = self.store.get_active_revision()
             next_rev = self.store.peek_next_revision()
-            retracted_shard = self.store.load_committed_shard(batch_key)
+            retracted_rev, retracted_shard = self.store.load_committed_entry(batch_key)
+            history = self.accum.snapshot_history()
             try:
                 updated_report = self.merger.apply_retraction(retracted_shard, new_revision=next_rev)
                 self.quarantine.evaluate_aligned_cells((), membrane_revision=next_rev)
-                self.accum.commit_step(membrane_revision=next_rev, polarity_reversed=False)
-                receipt = self.store.retract_commit(batch_key, reason, updated_report, self.accum.snapshot_state())
+                # Remove the retracted step and replay survivors first; the
+                # resulting attribution is the one the ledger records.
+                self.accum.retract_revision(retracted_rev, new_revision=next_rev)
+                receipt = self.store.retract_commit(
+                    batch_key, reason, updated_report, self.accum.snapshot_state()
+                )
             except Exception:
                 self._rollback_memory(active_rev)
+                self.accum.restore_history(history)
                 raise
             return {
                 "retraction": receipt.to_dict(),

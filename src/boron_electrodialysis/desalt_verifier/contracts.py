@@ -85,6 +85,7 @@ class FaultReplayReport:
     idempotent_replay_verified: bool
     retraction_exact_parity: bool
     rollback_isolation_verified: bool
+    reversal_attribution_verified: bool = True
     details: dict[str, object] = field(default_factory=dict)
 
     @property
@@ -96,6 +97,7 @@ class FaultReplayReport:
             and self.idempotent_replay_verified
             and self.retraction_exact_parity
             and self.rollback_isolation_verified
+            and self.reversal_attribution_verified
         )
 
     def to_dict(self) -> dict[str, object]:
@@ -107,5 +109,6 @@ class FaultReplayReport:
             "idempotent_replay_verified": self.idempotent_replay_verified,
             "retraction_exact_parity": self.retraction_exact_parity,
             "rollback_isolation_verified": self.rollback_isolation_verified,
+            "reversal_attribution_verified": self.reversal_attribution_verified,
             "details": dict(self.details),
         }

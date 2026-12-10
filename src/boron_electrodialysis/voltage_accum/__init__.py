@@ -5,6 +5,7 @@ from .contracts import (
     VoltageAccumConfig,
     VoltageWeightState,
 )
+from .cycles import derive_cycle_key
 from .service import (
     VoltageAccumService,
     clip_l2_gradient,
@@ -18,4 +19,5 @@ __all__ = [
     "VoltageWeightState",
     "clip_l2_gradient",
     "compute_l2_norm",
+    "derive_cycle_key",
 ]

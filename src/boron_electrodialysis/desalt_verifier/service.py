@@ -180,12 +180,84 @@ class DesaltVerifierService:
         is_bounded = (memory_ratio <= size_ratio * 2.2) and (bytes_per_cell <= 16_384.0)
         return LinearMemoryProbeReport(small_n, large_n, small_peak, large_peak, size_ratio, memory_ratio, bytes_per_cell, is_bounded)
 
+    def _run_reversal_cycle_suite(self) -> bool:
+        """Verify one reversal reported by many stacks decays exactly once.
+
+        Covers supplemental-before-body, body-then-supplemental, per-stack
+        microbatch splitting, and retraction of the sole reversal witness.
+        """
+        from boron_electrodialysis.pipeline import ElectrodialysisPipeline
+
+        base_ts = 1_733_700_000_000
+        rows = generate_synthetic_readings(6, base_ts_ms=base_ts, seed=self._seed)
+        raw = [r.to_dict() for r in rows]
+        single_lr = 0.08 * 0.85
+
+        def _split_schedule(order: tuple[int, ...]) -> tuple[float, int]:
+            pipeline = ElectrodialysisPipeline(":memory:")
+            try:
+                for idx in order:
+                    pipeline.commit_stack_batch(
+                        f"rev-split-{idx}",
+                        raw[idx * 2 : (idx + 1) * 2],
+                        base_ts,
+                        base_ts + 20_000,
+                        polarity_reversed=True,
+                        micro_chunk_size=1,
+                    )
+                state = pipeline.accum.snapshot_state()
+                return state.effective_lr, state.reversal_count
+            finally:
+                pipeline.close()
+
+        lr_fwd, cnt_fwd = _split_schedule((0, 1, 2))
+        lr_rev, cnt_rev = _split_schedule((2, 0, 1))
+        split_ok = (
+            abs(lr_fwd - single_lr) < 1e-12
+            and abs(lr_rev - single_lr) < 1e-12
+            and cnt_fwd == 1
+            and cnt_rev == 1
+        )
+
+        # Supplemental reversal witness reported after later healthy cycles,
+        # then retracted: attribution must match the clean production order.
+        clean = ElectrodialysisPipeline(":memory:")
+        faulty = ElectrodialysisPipeline(":memory:")
+        try:
+            clean.commit_stack_batch(
+                "clean-c1", raw[:4], base_ts, base_ts + 20_000, polarity_reversed=False
+            )
+            clean.commit_stack_batch(
+                "clean-c2", raw[4:], base_ts + 20_000, base_ts + 40_000, polarity_reversed=True
+            )
+            faulty.commit_stack_batch(
+                "fault-c1", raw[:4], base_ts, base_ts + 20_000, polarity_reversed=False
+            )
+            faulty.commit_stack_batch(
+                "fault-c1-supp", raw[4:], base_ts, base_ts + 20_000, polarity_reversed=True
+            )
+            faulty.commit_stack_batch(
+                "fault-c2", raw[4:], base_ts + 20_000, base_ts + 40_000, polarity_reversed=True
+            )
+            retracted = faulty.retract_stack_batch("fault-c1-supp")
+            retract_ok = (
+                faulty.accum.weights == clean.accum.weights
+                and retracted["weights"]["reversal_count"] == 1
+                and clean.accum.reversal_count == 1
+            )
+        finally:
+            clean.close()
+            faulty.close()
+
+        return split_ok and retract_ok
+
     def run_fault_replay_suite(self) -> FaultReplayReport:
         """Exercise schedule parity, stale fencing, idempotency, retraction, and rollback."""
         base_ts = 1_733_700_000_000
         policy = IngestWindowPolicy(base_ts, base_ts + 100_000)
         rows = generate_synthetic_readings(12, base_ts_ms=base_ts, seed=self._seed)
         parity = self.run_parity_suite(rows, policy)
+        reversal_ok = self._run_reversal_cycle_suite()
 
         store = MembraneWalStoreService(":memory:")
         merger, quarantine, accum = StackShardMergeService(), FoulingQuarantineService(), VoltageAccumService()
@@ -240,5 +312,11 @@ class DesaltVerifierService:
             idempotent_replay_verified=idempotent_ok,
             retraction_exact_parity=retraction_exact,
             rollback_isolation_verified=rollback_ok,
-            details={"schedules_verified": len(parity.outcomes), "retraction_signature_match": retraction_exact, "rollback_target_revision": 1},
+            reversal_attribution_verified=reversal_ok,
+            details={
+                "schedules_verified": len(parity.outcomes),
+                "retraction_signature_match": retraction_exact,
+                "rollback_target_revision": 1,
+                "reversal_cycle_attribution": reversal_ok,
+            },
         )

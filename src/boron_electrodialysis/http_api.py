@@ -105,6 +105,7 @@ class ElectrodialysisRouter:
                     if payload.get("micro_chunk_size") is None
                     else int(payload["micro_chunk_size"])
                 )
+                batch_key_group = payload.get("batch_key_group")
                 result = self._pipeline.commit_stack_batch(
                     batch_key=batch_key,
                     raw_records=records,
@@ -113,6 +114,7 @@ class ElectrodialysisRouter:
                     expected_revision=expected_rev,
                     polarity_reversed=polarity_reversed,
                     micro_chunk_size=micro_chunk,
+                    batch_key_group=None if batch_key_group is None else str(batch_key_group),
                 )
                 status = (
                     HTTPStatus.OK

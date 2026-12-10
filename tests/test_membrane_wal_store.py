@@ -172,6 +172,80 @@ class TestMembraneWalStore(unittest.TestCase):
         self.assertEqual(decoded.exact_key(), shard.exact_key())
         self.assertEqual(decoded.stack_counts, shard.stack_counts)
 
+    def test_cycle_metadata_persisted_and_survives_reopen(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_file = str(Path(tmpdir) / "cycle.sqlite3")
+            store = MembraneWalStoreService(db_file)
+            shard1, rep1 = _make_shard(1)
+            shard2, rep2 = _make_shard(2)
+            w1 = VoltageWeightState(1, (0.49, 0.31, 0.20), 1, 0.068)
+            try:
+                store.commit_batch(
+                    "cycle-key-1", 0, 1, shard1, rep1, w1, (),
+                    cycle_key="cycle@100", cycle_start_ms=100, polarity_reversed=True,
+                )
+                store.commit_batch(
+                    "cycle-key-2", 1, 2, shard2, rep2, w1, (),
+                    cycle_key="cycle@100", cycle_start_ms=100, polarity_reversed=True,
+                )
+            finally:
+                store.close()
+
+            reopened = MembraneWalStoreService(db_file)
+            try:
+                rows = reopened.list_active_cycle_commits()
+                self.assertEqual(len(rows), 2)
+                self.assertEqual({r[1] for r in rows}, {"cycle@100"})
+                self.assertEqual({r[3] for r in rows}, {True})
+            finally:
+                reopened.close()
+
+    def test_legacy_ledger_gets_cycle_columns_migrated(self) -> None:
+        import sqlite3
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_file = str(Path(tmpdir) / "legacy.sqlite3")
+            legacy = sqlite3.connect(db_file)
+            legacy.executescript(
+                "CREATE TABLE membrane_revisions (revision INTEGER PRIMARY KEY, batch_key TEXT NOT NULL,"
+                " status TEXT NOT NULL, cell_count INTEGER NOT NULL, exact_signature_json TEXT NOT NULL,"
+                " weights_json TEXT NOT NULL, reversal_count INTEGER NOT NULL, created_ts_ms INTEGER NOT NULL);"
+                "CREATE TABLE stack_commits (batch_key TEXT PRIMARY KEY, revision INTEGER NOT NULL,"
+                " status TEXT NOT NULL, shard_json TEXT NOT NULL, report_json TEXT NOT NULL,"
+                " created_ts_ms INTEGER NOT NULL);"
+                "CREATE TABLE fouling_holds (id INTEGER PRIMARY KEY AUTOINCREMENT, revision INTEGER NOT NULL,"
+                " stack_id TEXT NOT NULL, status TEXT NOT NULL, attenuation REAL NOT NULL,"
+                " reason TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1);"
+            )
+            legacy.close()
+
+            store = MembraneWalStoreService(db_file)
+            try:
+                shard, rep = _make_shard(1)
+                w1 = VoltageWeightState(1, (0.49, 0.31, 0.20), 1, 0.068)
+                store.commit_batch(
+                    "legacy-key", 0, 1, shard, rep, w1, (),
+                    cycle_key="cycle@100", cycle_start_ms=100, polarity_reversed=True,
+                )
+                rows = store.list_active_cycle_commits()
+                self.assertEqual(rows[0][1], "cycle@100")
+                self.assertTrue(rows[0][3])
+            finally:
+                store.close()
+
+    def test_retraction_records_reversal_count_from_weight_state(self) -> None:
+        store = MembraneWalStoreService(":memory:")
+        try:
+            shard, rep = _make_shard(1)
+            w1 = VoltageWeightState(1, (0.49, 0.31, 0.20), 1, 0.068)
+            store.commit_batch("ret-cycle-1", 0, 1, shard, rep, w1, ())
+            rewound = VoltageWeightState(2, (0.50, 0.30, 0.20), 0, 0.08)
+            store.retract_commit("ret-cycle-1", "late_fault", rep, rewound)
+            revisions = store.snapshot_ledger().revisions
+            self.assertEqual(revisions[-1]["reversal_count"], 0)
+        finally:
+            store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

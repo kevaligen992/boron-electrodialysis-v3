@@ -109,6 +109,7 @@ class MembraneWalStoreService:
                     "id INTEGER PRIMARY KEY AUTOINCREMENT, revision INTEGER NOT NULL, stack_id TEXT NOT NULL, "
                     "status TEXT NOT NULL, attenuation REAL NOT NULL, reason TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1)"
                 )
+                self._ensure_cycle_columns()
                 cnt = int(self._conn.execute("SELECT COUNT(*) FROM membrane_revisions WHERE revision = 0").fetchone()[0])
                 if cnt == 0:
                     self._conn.execute(
@@ -119,6 +120,22 @@ class MembraneWalStoreService:
             except Exception:
                 self._conn.execute("ROLLBACK")
                 raise
+
+    def _ensure_cycle_columns(self) -> None:
+        """Add cycle attribution columns to pre-existing ledgers in place."""
+        existing = {
+            str(row["name"])
+            for row in self._conn.execute("PRAGMA table_info(stack_commits)").fetchall()
+        }
+        if "cycle_key" not in existing:
+            self._conn.execute("ALTER TABLE stack_commits ADD COLUMN cycle_key TEXT")
+        if "cycle_start_ms" not in existing:
+            self._conn.execute("ALTER TABLE stack_commits ADD COLUMN cycle_start_ms INTEGER")
+        if "polarity_reversed" not in existing:
+            self._conn.execute("ALTER TABLE stack_commits ADD COLUMN polarity_reversed INTEGER NOT NULL DEFAULT 0")
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_stack_commits_cycle ON stack_commits(cycle_key, revision)"
+        )
 
     def _active_rev(self) -> int:
         row = self._conn.execute("SELECT COALESCE(MAX(revision), 0) FROM membrane_revisions WHERE status = 'active'").fetchone()
@@ -177,6 +194,9 @@ class MembraneWalStoreService:
         report: ReducedStackReport,
         weight_state: VoltageWeightState,
         decisions: Sequence[QuarantineDecision],
+        cycle_key: str | None = None,
+        cycle_start_ms: int | None = None,
+        polarity_reversed: bool = False,
     ) -> CommitReceipt:
         """Atomically persist revision, stack shard, and fouling holds via BEGIN IMMEDIATE."""
         if not batch_key.strip():
@@ -202,14 +222,30 @@ class MembraneWalStoreService:
                     raise RevisionConflictError(f"allocated revision {allocated_revision} != next {expected_next}")
 
                 now_ms = int(time.time() * 1000)
+                resolved_cycle = (
+                    cycle_key
+                    if cycle_key
+                    else (f"cycle@{cycle_start_ms}" if cycle_start_ms is not None else None)
+                )
                 self._conn.execute(
                     "INSERT INTO membrane_revisions VALUES (?, ?, 'active', ?, ?, ?, ?, ?)",
                     (allocated_revision, batch_key, report.cell_count, json.dumps(list(report.exact_signature)),
                      json.dumps(list(weight_state.weights)), weight_state.reversal_count, now_ms),
                 )
                 self._conn.execute(
-                    "INSERT OR REPLACE INTO stack_commits VALUES (?, ?, 'committed', ?, ?, ?)",
-                    (batch_key, allocated_revision, serialize_accumulator(shard), json.dumps(report.to_dict()), now_ms),
+                    "INSERT OR REPLACE INTO stack_commits "
+                    "(batch_key, revision, status, shard_json, report_json, created_ts_ms, cycle_key, cycle_start_ms, polarity_reversed) "
+                    "VALUES (?, ?, 'committed', ?, ?, ?, ?, ?, ?)",
+                    (
+                        batch_key,
+                        allocated_revision,
+                        serialize_accumulator(shard),
+                        json.dumps(report.to_dict()),
+                        now_ms,
+                        resolved_cycle,
+                        cycle_start_ms,
+                        1 if polarity_reversed else 0,
+                    ),
                 )
                 quarantined: list[str] = []
                 for dec in decisions:
@@ -243,6 +279,43 @@ class MembraneWalStoreService:
             if row is None or row["status"] != "committed":
                 raise StoreError(f"no active committed shard for batch_key={batch_key}")
             return deserialize_accumulator(str(row["shard_json"]))
+
+    def load_committed_entry(self, batch_key: str) -> tuple[int, ExactStackAccumulator]:
+        """Load the revision and exact shard for an active committed batch key."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT revision, status, shard_json FROM stack_commits WHERE batch_key = ?",
+                (batch_key,),
+            ).fetchone()
+            if row is None or row["status"] != "committed":
+                raise StoreError(f"no active committed shard for batch_key={batch_key}")
+            return int(row["revision"]), deserialize_accumulator(str(row["shard_json"]))
+
+    def list_active_cycle_commits(
+        self,
+    ) -> tuple[tuple[int, str, int, bool, int], ...]:
+        """Return active commit cycle metadata in production order.
+
+        Each entry is ``(revision, cycle_key, cycle_start_ms, polarity_reversed,
+        cell_count)``, ordered by causal cycle start then revision.  This is the
+        ledger view used to rebuild reversal attribution after a rollback.
+        """
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT sc.revision, sc.cycle_key, sc.cycle_start_ms, sc.polarity_reversed, mr.cell_count "
+                "FROM stack_commits sc JOIN membrane_revisions mr ON mr.revision = sc.revision "
+                "WHERE sc.status = 'committed' ORDER BY COALESCE(sc.cycle_start_ms, sc.revision), sc.revision"
+            ).fetchall()
+            return tuple(
+                (
+                    int(r["revision"]),
+                    str(r["cycle_key"]) if r["cycle_key"] is not None else f"revision:{int(r['revision'])}",
+                    int(r["cycle_start_ms"]) if r["cycle_start_ms"] is not None else int(r["revision"]),
+                    bool(r["polarity_reversed"]),
+                    int(r["cell_count"]),
+                )
+                for r in rows
+            )
 
     def retract_commit(
         self,

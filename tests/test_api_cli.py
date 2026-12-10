@@ -114,6 +114,46 @@ class TestApiAndCli(unittest.TestCase):
         finally:
             pipeline.close()
 
+    def test_router_split_stack_supplemental_decays_once(self) -> None:
+        pipeline = ElectrodialysisPipeline(":memory:")
+        try:
+            router = ElectrodialysisRouter(pipeline)
+            base_ts = 1_733_700_000_000
+            lrs = []
+            for idx in range(3):
+                body = json.loads(_payload(f"supp-key-{idx}", seed=30 + idx).decode("utf-8"))
+                body["polarity_reversed"] = True
+                body["records"] = body["records"][:2]
+                code, res = router.dispatch(
+                    "POST", "/api/v1/stacks/commit", json.dumps(body).encode("utf-8")
+                )
+                self.assertEqual(code, 201)
+                lrs.append(round(res["voltage_step"]["effective_lr"], 12))
+                self.assertEqual(res["cycle_key"], f"cycle@{base_ts}")
+            self.assertEqual(set(lrs), {round(0.08 * 0.85, 12)})
+        finally:
+            pipeline.close()
+
+    def test_router_batch_key_group_override_groups_supplementals(self) -> None:
+        pipeline = ElectrodialysisPipeline(":memory:")
+        try:
+            router = ElectrodialysisRouter(pipeline)
+            for idx in range(2):
+                body = json.loads(_payload(f"group-key-{idx}", seed=40 + idx).decode("utf-8"))
+                # Slightly different windows but explicitly one production group.
+                body["window_start_ms"] += idx
+                body["window_cutoff_ms"] += idx
+                body["polarity_reversed"] = True
+                body["batch_key_group"] = "line1-reversal-7"
+                code, res = router.dispatch(
+                    "POST", "/api/v1/stacks/commit", json.dumps(body).encode("utf-8")
+                )
+                self.assertEqual(code, 201)
+                self.assertEqual(res["cycle_key"], "line1-reversal-7")
+                self.assertEqual(res["voltage_step"]["effective_lr"], 0.08 * 0.85)
+        finally:
+            pipeline.close()
+
     def test_router_bad_json_returns_400(self) -> None:
         pipeline = ElectrodialysisPipeline(":memory:")
         try:
